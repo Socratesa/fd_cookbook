@@ -285,40 +285,71 @@ def _handle_prefill(self, tasks):
 
 ```python
 def _decode_process_splitwise_requests(self):
-    """
-    Decode 处理从 Prefill 发来的请求（在独立线程中运行）
-    """
     allocate_resource_requests: list[Request] = []
     prefilled_request_outputs: list[RequestOutput] = []
-    
+
     def _fetch_requests():
-        """从队列获取请求"""
+        """从队列获取：1. 资源申请请求；2. Prefill 完成的计算结果"""
         items = self.engine_worker_queue.get_disaggregated_tasks()
-        for item in items:
-            tasks = item[1]
+        for _, tasks in items:
             if isinstance(tasks[0], Request):
-                # 收到需要预分配资源的请求
                 allocate_resource_requests.extend(tasks)
             elif isinstance(tasks[0], RequestOutput):
-                # 收到已 prefill 完成的请求
                 prefilled_request_outputs.extend(tasks)
 
     def _process_allocate_resource_requests():
-        """处理资源分配请求"""
-        for task in allocate_resource_requests:
+        """第一阶段：资源握手。确认 Decode 节点有足够 KV Cache 空间并通知 Prefill"""
+        processed_indices = []
+        for idx, task in enumerate(allocate_resource_requests):
             if self.resource_manager.preallocate_resource_in_d(task):
-                # 资源分配成功，通知 Prefill
+                # 成功预留显存，通知 Prefill 可以开始计算并传送 KV Cache
                 self.split_connector.send_cache_info_to_prefill([task])
-    
+                processed_indices.append(idx)
+        
+        # 移除已处理请求
+        for idx in sorted(processed_indices, reverse=True):
+            allocate_resource_requests.pop(idx)
+
+    def _process_prefilled_requests():
+      # 使用 nonlocal 修改外部函数中定义的缓冲区列表
+      nonlocal prefilled_request_outputs
+      
+      ready_request_outputs = []     # 存放调度器已识别、可以开始生成的请求
+      waiting_request_outputs = []   # 存放调度器还未同步、需要留到下次循环处理的请求
+  
+      # 1. 过滤：检查哪些请求可以进入 Decode 阶段
+      for req_output in prefilled_request_outputs:
+          if self.scheduler.has_request(req_output.request_id):
+              ready_request_outputs.append(req_output)
+          else:
+              # API Server 还没把请求元数据同步给调度器，继续等待
+              waiting_request_outputs.append(req_output)
+  
+      # 2. 更新缓冲区：只保留那些还在等待的请求
+      prefilled_request_outputs = waiting_request_outputs
+  
+      # 3. 处理就绪的请求
+      for req_output in ready_request_outputs:
+          request_id = req_output.request_id
+  
+          # 分支 A: 如果 Prefill 出错或已生成结束符，直接回收资源并结束
+          if req_output.error_code != 200 or self._is_eos(req_output):
+              self.resource_manager.pre_recycle_resource(request_id)
+              self.scheduler.put_results([req_output])
+              continue
+
+          # 分支 B: 正常接管，开始自回归生成
+          self.token_processor.tokens_counter[request_id] = 1 # 初始化 Token 计数
+          self.scheduler.put_results([req_output])            # 返回首字 (TTFT)
+          self.resource_manager.add_prefilled_request(req_output) # 正式加入 Decode 循环
+
     def decode_loop():
-        """Decode 主循环"""
         while self.running:
             _fetch_requests()
             _process_allocate_resource_requests()
             _process_prefilled_requests()
             time.sleep(0.001)
-    
-    # 启动处理线程
+
     threading.Thread(target=decode_loop, daemon=True).start()
 ```
 
